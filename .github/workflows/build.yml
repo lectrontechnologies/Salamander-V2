@@ -35,6 +35,10 @@ jobs:
 
       - name: Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          # O pacote padrao 'tools' nao existe mais; os pacotes necessarios
+          # sao instalados no passo seguinte.
+          packages: ''
 
       - name: Instalar SDK e NDK
         run: |
