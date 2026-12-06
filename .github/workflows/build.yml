@@ -49,7 +49,7 @@ jobs:
         run: |
           pip install aqtinstall
           aqt install-qt linux desktop "${QT_VERSION}" linux_gcc_64 -O "$QT_DIR"
-          aqt install-qt linux android "${QT_VERSION}" android_arm64_v8a -O "$QT_DIR" -m qtquickdialogs
+          aqt install-qt linux android "${QT_VERSION}" android_arm64_v8a -O "$QT_DIR"
 
       - name: Desempacotar projeto em hydra-android/
         run: |
@@ -67,7 +67,7 @@ jobs:
           set(TBB_PREFIX "" CACHE PATH "Prefixo de instalacao do oneTBB para Android")
           set(ANDROID_SRC_DIR "" CACHE PATH "Pasta android-src (assets do USD)")
 
-          find_package(Qt6 REQUIRED COMPONENTS Core Gui Qml Quick QuickControls2 Dialogs OpenGL)
+          find_package(Qt6 REQUIRED COMPONENTS Core Gui Qml Quick QuickControls2 OpenGL)
           qt_standard_project_setup(REQUIRES 6.5)
 
           qt_add_executable(hydraApp
@@ -83,7 +83,7 @@ jobs:
           )
 
           target_link_libraries(hydraApp PRIVATE
-              Qt6::Core Qt6::Gui Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::Dialogs Qt6::OpenGL
+              Qt6::Core Qt6::Gui Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::OpenGL
           )
 
           if(WITH_HYDRA)
