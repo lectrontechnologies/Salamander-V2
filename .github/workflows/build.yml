@@ -435,6 +435,7 @@ jobs:
           #include <QOpenGLFramebufferObjectFormat>
           #include <QOpenGLShaderProgram>
           #include <QPointer>
+          #include <QQuickOpenGLUtils>
           #include <QQuickWindow>
           #include <vector>
 
@@ -531,8 +532,8 @@ jobs:
                       QMetaObject::invokeMethod(m_item, [p, status] { if (p) p->setStatus(status); },
                                                 Qt::QueuedConnection);
                   }
-                  if (m_window)
-                      m_window->resetOpenGLState();
+                  // Qt 6: o estado do GL e restaurado pela classe utilitaria.
+                  QQuickOpenGLUtils::resetOpenGLState();
               }
 
           private:
