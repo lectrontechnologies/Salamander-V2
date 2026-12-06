@@ -1,0 +1,1356 @@
+name: Build Hydra teste APK
+
+# Gera um APK Qt Quick (landscape) com viewport OpenGL ES: grade no chao, girar,
+# mover e zoom por toque, botao "importar cena usd" e, se o build do USD der
+# certo, um interruptor para renderizar com Hydra (Storm).
+# O build do USD para Android e experimental: se falhar, o APK sai sem Hydra e o
+# log do USD fica salvo como artefato para diagnostico.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    env:
+      QT_VERSION: "6.8.0"
+      QT_DIR: ${{ github.workspace }}/Qt
+      NDK_VERSION: "26.1.10909125"
+      DEPS: ${{ github.workspace }}/deps
+      USD_PREFIX: ${{ github.workspace }}/usd-install
+      USD_TAG: "v24.11"
+      TBB_TAG: "v2021.13.0"
+      OSD_TAG: "v3_6_0"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Java 17 (Gradle)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Instalar SDK e NDK
+        run: |
+          yes | sdkmanager --licenses > /dev/null
+          sdkmanager --install "platforms;android-34" "build-tools;34.0.0" "platform-tools" "cmake;3.22.1" "ndk;${NDK_VERSION}"
+
+      - name: Instalar Qt (host e Android)
+        run: |
+          pip install aqtinstall
+          aqt install-qt linux desktop "${QT_VERSION}" linux_gcc_64 -O "$QT_DIR"
+          aqt install-qt linux android "${QT_VERSION}" android_arm64_v8a -O "$QT_DIR" -m qtquickdialogs
+
+      - name: Desempacotar projeto em hydra-android/
+        run: |
+          mkdir -p hydra-android
+          cat > hydra-android/CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.21)
+          project(HydraApp LANGUAGES CXX)
+
+          set(CMAKE_CXX_STANDARD 17)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          set(CMAKE_AUTOMOC ON)
+
+          option(WITH_HYDRA "Compilar com OpenUSD/Hydra (Storm)" OFF)
+          set(USD_PREFIX "" CACHE PATH "Prefixo de instalacao do OpenUSD para Android")
+          set(TBB_PREFIX "" CACHE PATH "Prefixo de instalacao do oneTBB para Android")
+          set(ANDROID_SRC_DIR "" CACHE PATH "Pasta android-src (assets do USD)")
+
+          find_package(Qt6 REQUIRED COMPONENTS Core Gui Qml Quick QuickControls2 Dialogs OpenGL)
+          qt_standard_project_setup(REQUIRES 6.5)
+
+          qt_add_executable(hydraApp
+              src/main.cpp
+              src/usdimporter.cpp
+          )
+
+          qt_add_qml_module(hydraApp
+              URI App
+              VERSION 1.0
+              QML_FILES qml/Main.qml
+              SOURCES src/hydraviewport.h src/hydraviewport.cpp src/usdimporter.h
+          )
+
+          target_link_libraries(hydraApp PRIVATE
+              Qt6::Core Qt6::Gui Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::Dialogs Qt6::OpenGL
+          )
+
+          if(WITH_HYDRA)
+              list(APPEND CMAKE_PREFIX_PATH "${USD_PREFIX}")
+              find_package(pxr REQUIRED CONFIG PATHS "${USD_PREFIX}" NO_DEFAULT_PATH)
+              target_sources(hydraApp PRIVATE src/hydrabackend.cpp src/hydrabackend.h)
+              target_compile_definitions(hydraApp PRIVATE WITH_HYDRA=1)
+              target_include_directories(hydraApp PRIVATE ${PXR_INCLUDE_DIRS} "${TBB_PREFIX}/include")
+              target_link_libraries(hydraApp PRIVATE ${PXR_LIBRARIES})
+              file(GLOB _usd_libs "${USD_PREFIX}/lib/libusd_ms.so")
+              file(GLOB _tbb_libs "${TBB_PREFIX}/lib/libtbb*.so")
+              set_property(TARGET hydraApp APPEND PROPERTY QT_ANDROID_EXTRA_LIBS ${_usd_libs} ${_tbb_libs})
+          endif()
+
+          if(ANDROID_SRC_DIR)
+              set_property(TARGET hydraApp APPEND PROPERTY QT_ANDROID_PACKAGE_SOURCE_DIR "${ANDROID_SRC_DIR}")
+          endif()
+          EOF
+
+          mkdir -p hydra-android/src
+          cat > hydra-android/src/main.cpp <<'EOF'
+          #include <QGuiApplication>
+          #include <QQmlApplicationEngine>
+          #include <QQmlContext>
+          #include <QQuickWindow>
+          #include <QSGRendererInterface>
+          #include <QSurfaceFormat>
+
+          #include "usdimporter.h"
+
+          #ifdef Q_OS_ANDROID
+          #include <QCoreApplication>
+          #include <QJniObject>
+          #endif
+
+          #ifdef WITH_HYDRA
+          #include <QDir>
+          #include <QDirIterator>
+          #include <QFile>
+          #include <QRegularExpression>
+          #include <QStandardPaths>
+
+          // Copia os plugInfo.json do USD (assets do APK) para uma pasta real e aponta a
+          // biblioteca monolitica para o caminho absoluto dela.
+          static void setupUsdPlugins()
+          {
+              const QString dst = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) + "/usd";
+              QDir().mkpath(dst);
+              const QString src = QStringLiteral("assets:/usd");
+
+              QDirIterator it(src, QDirIterator::Subdirectories);
+              while (it.hasNext()) {
+                  const QString p = it.next();
+                  const QString out = dst + p.mid(src.size());
+                  if (QFileInfo(p).isDir()) {
+                      QDir().mkpath(out);
+                  } else {
+                      QDir().mkpath(QFileInfo(out).path());
+                      QFile::remove(out);
+                      QFile::copy(p, out);
+                  }
+              }
+
+              const QString lib = QCoreApplication::applicationDirPath() + "/libusd_ms.so";
+              QDirIterator j(dst, QStringList{"plugInfo.json"}, QDir::Files, QDirIterator::Subdirectories);
+              const QRegularExpression re("\"LibraryPath\"\\s*:\\s*\"[^\"]*\"");
+              while (j.hasNext()) {
+                  QFile f(j.next());
+                  if (!f.open(QIODevice::ReadOnly)) continue;
+                  QString t = QString::fromUtf8(f.readAll());
+                  f.close();
+                  t.replace(re, "\"LibraryPath\": \"" + lib + "\"");
+                  if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) { f.write(t.toUtf8()); f.close(); }
+              }
+              qputenv("PXR_PLUGINPATH_NAME", dst.toUtf8());
+          }
+          #endif
+
+          int main(int argc, char *argv[])
+          {
+              // QQuickFramebufferObject exige o backend OpenGL do Qt Quick.
+              QQuickWindow::setGraphicsApi(QSGRendererInterface::OpenGL);
+
+              QSurfaceFormat fmt;
+              fmt.setRenderableType(QSurfaceFormat::OpenGLES);
+              fmt.setVersion(3, 2);
+              fmt.setDepthBufferSize(24);
+              fmt.setStencilBufferSize(8);
+              QSurfaceFormat::setDefaultFormat(fmt);
+
+              QGuiApplication app(argc, argv);
+
+          #ifdef Q_OS_ANDROID
+              // Forca landscape (SCREEN_ORIENTATION_SENSOR_LANDSCAPE = 6).
+              QNativeInterface::QAndroidApplication::runOnAndroidMainThread([] {
+                  QJniObject activity = QNativeInterface::QAndroidApplication::context();
+                  if (activity.isValid())
+                      activity.callMethod<void>("setRequestedOrientation", "(I)V", 6);
+              });
+          #endif
+
+          #ifdef WITH_HYDRA
+              setupUsdPlugins();
+          #endif
+
+              UsdImporter importer;
+              QQmlApplicationEngine engine;
+              engine.rootContext()->setContextProperty(QStringLiteral("importer"), &importer);
+              engine.loadFromModule("App", "Main");
+              if (engine.rootObjects().isEmpty())
+                  return -1;
+              return app.exec();
+          }
+          EOF
+
+          mkdir -p hydra-android/src
+          cat > hydra-android/src/usdimporter.h <<'EOF'
+          #pragma once
+
+          #include <QObject>
+          #include <QString>
+          #include <QUrl>
+
+          // Verifica o arquivo escolhido e, se for USD, copia para o cache do app e
+          // avisa o viewport pelo sinal sceneReady(caminho).
+          class UsdImporter : public QObject
+          {
+              Q_OBJECT
+              Q_PROPERTY(QString message READ message NOTIFY messageChanged)
+
+          public:
+              explicit UsdImporter(QObject *parent = nullptr);
+              QString message() const;
+              Q_INVOKABLE void importFile(const QUrl &url);
+
+          signals:
+              void messageChanged();
+              void sceneReady(const QString &path);
+
+          private:
+              void setMessage(const QString &text);
+              QString m_message;
+          };
+          EOF
+
+          mkdir -p hydra-android/src
+          cat > hydra-android/src/usdimporter.cpp <<'EOF'
+          #include "usdimporter.h"
+
+          #include <QDir>
+          #include <QFile>
+          #include <QStandardPaths>
+
+          namespace {
+
+          // Procura no diretorio central do zip uma entrada com extensao USD (sem zip64).
+          bool zipContainsUsd(QFile &file)
+          {
+              const qint64 size = file.size();
+              const qint64 tailSize = qMin(size, qint64(65557));
+              if (!file.seek(size - tailSize))
+                  return false;
+              const QByteArray tail = file.read(tailSize);
+              const int eocd = tail.lastIndexOf(QByteArray("PK\x05\x06", 4));
+              if (eocd < 0 || eocd + 22 > tail.size())
+                  return false;
+
+              const auto *e = reinterpret_cast<const uchar *>(tail.constData()) + eocd;
+              const quint16 entryCount = e[10] | (e[11] << 8);
+              const quint32 cdOffset = e[16] | (e[17] << 8) | (e[18] << 16) | (quint32(e[19]) << 24);
+              if (!file.seek(cdOffset))
+                  return false;
+
+              for (quint16 i = 0; i < entryCount; ++i) {
+                  const QByteArray h = file.read(46);
+                  if (h.size() < 46 || !h.startsWith(QByteArray("PK\x01\x02", 4)))
+                      return false;
+                  const auto *p = reinterpret_cast<const uchar *>(h.constData());
+                  const quint16 nameLen = p[28] | (p[29] << 8);
+                  const quint16 extraLen = p[30] | (p[31] << 8);
+                  const quint16 commentLen = p[32] | (p[33] << 8);
+                  const QString name = QString::fromUtf8(file.read(nameLen)).toLower();
+                  if (!file.seek(file.pos() + extraLen + commentLen))
+                      return false;
+                  if (name.endsWith(".usd") || name.endsWith(".usda")
+                      || name.endsWith(".usdc") || name.endsWith(".usdz"))
+                      return true;
+              }
+              return false;
+          }
+
+          // Copia o arquivo inteiro para o cache (o USD nao abre content:// do Android).
+          QString copyToCache(QFile &file, const QString &ext)
+          {
+              const QString dir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
+              QDir().mkpath(dir);
+              const QString out = dir + "/cena_importada" + ext;
+              QFile::remove(out);
+              file.seek(0);
+              QFile dst(out);
+              if (!dst.open(QIODevice::WriteOnly))
+                  return QString();
+              while (!file.atEnd())
+                  dst.write(file.read(1 << 20));
+              dst.close();
+              return out;
+          }
+
+          } // namespace
+
+          UsdImporter::UsdImporter(QObject *parent) : QObject(parent) {}
+
+          QString UsdImporter::message() const { return m_message; }
+
+          void UsdImporter::setMessage(const QString &text)
+          {
+              if (m_message == text)
+                  return;
+              m_message = text;
+              emit messageChanged();
+          }
+
+          void UsdImporter::importFile(const QUrl &url)
+          {
+              QFile file(url.isLocalFile() ? url.toLocalFile() : url.toString());
+              if (!file.open(QIODevice::ReadOnly)) {
+                  setMessage(QStringLiteral("não foi possível abrir o arquivo"));
+                  return;
+              }
+
+              const QByteArray head = file.read(8);
+              QString ext;
+
+              if (head.startsWith("#usda")) {
+                  ext = ".usda";
+              } else if (head.startsWith("PXR-USDC")) {
+                  ext = ".usdc";
+              } else if (head.startsWith("PK\x03\x04")) {
+                  if (!zipContainsUsd(file)) {
+                      setMessage(QStringLiteral("o arquivo zip não contém cenas usd"));
+                      return;
+                  }
+                  ext = ".usdz"; // zip com USD: tenta abrir como usdz
+              } else {
+                  setMessage(QStringLiteral("o arquivo não é uma cena USD"));
+                  return;
+              }
+
+              const QString path = copyToCache(file, ext);
+              if (path.isEmpty()) {
+                  setMessage(QStringLiteral("não foi possível copiar a cena para o cache"));
+                  return;
+              }
+              setMessage(QStringLiteral("cena USD importada (%1)").arg(ext));
+              emit sceneReady(path);
+          }
+          EOF
+
+          mkdir -p hydra-android/src
+          cat > hydra-android/src/hydraviewport.h <<'EOF'
+          #pragma once
+
+          #include <QMatrix4x4>
+          #include <QQuickFramebufferObject>
+          #include <QString>
+          #include <QVector3D>
+          #include <QtQml/qqmlregistration.h>
+          #include <cmath>
+
+          // Camera orbital: gira em torno de um alvo, com pan e zoom.
+          struct OrbitCamera
+          {
+              float yaw = 0.7f, pitch = 0.5f, dist = 14.f;
+              QVector3D target{0, 0, 0};
+
+              QVector3D eye() const
+              {
+                  return target + dist * QVector3D(std::cos(pitch) * std::sin(yaw), std::sin(pitch),
+                                                   std::cos(pitch) * std::cos(yaw));
+              }
+              QMatrix4x4 view() const
+              {
+                  QMatrix4x4 m;
+                  m.lookAt(eye(), target, QVector3D(0, 1, 0));
+                  return m;
+              }
+              QMatrix4x4 proj(float aspect) const
+              {
+                  QMatrix4x4 m;
+                  m.perspective(45.f, aspect, 0.1f, 2000.f);
+                  return m;
+              }
+              void rotate(float dx, float dy)
+              {
+                  yaw -= dx * 0.005f;
+                  pitch = qBound(-1.5f, pitch + dy * 0.005f, 1.5f);
+              }
+              void zoom(float f) { dist = qBound(0.5f, dist / f, 500.f); }
+              void pan(float dx, float dy)
+              {
+                  const QVector3D fwd = (target - eye()).normalized();
+                  const QVector3D right = QVector3D::crossProduct(fwd, QVector3D(0, 1, 0)).normalized();
+                  const QVector3D up = QVector3D::crossProduct(right, fwd);
+                  target += (-right * dx + up * dy) * (dist * 0.0015f);
+              }
+          };
+
+          class HydraViewport : public QQuickFramebufferObject
+          {
+              Q_OBJECT
+              QML_ELEMENT
+              Q_PROPERTY(bool useHydra READ useHydra WRITE setUseHydra NOTIFY useHydraChanged)
+              Q_PROPERTY(QString status READ status NOTIFY statusChanged)
+
+          public:
+              explicit HydraViewport(QQuickItem *parent = nullptr);
+              Renderer *createRenderer() const override;
+
+              Q_INVOKABLE void rotate(float dx, float dy);
+              Q_INVOKABLE void pan(float dx, float dy);
+              Q_INVOKABLE void zoom(float factor);
+              Q_INVOKABLE void loadScene(const QString &path);
+
+              OrbitCamera camera() const { return m_cam; }
+              bool useHydra() const { return m_useHydra; }
+              void setUseHydra(bool on);
+              QString scenePath() const { return m_scene; }
+              QString status() const { return m_status; }
+              Q_INVOKABLE void setStatus(const QString &s);
+
+          signals:
+              void useHydraChanged();
+              void statusChanged();
+
+          private:
+              OrbitCamera m_cam;
+              bool m_useHydra = false;
+              QString m_scene;
+              QString m_status;
+          };
+          EOF
+
+          mkdir -p hydra-android/src
+          cat > hydra-android/src/hydraviewport.cpp <<'EOF'
+          #include "hydraviewport.h"
+
+          #include <QOpenGLExtraFunctions>
+          #include <QOpenGLFramebufferObject>
+          #include <QOpenGLFramebufferObjectFormat>
+          #include <QOpenGLShaderProgram>
+          #include <QPointer>
+          #include <QQuickWindow>
+          #include <vector>
+
+          #ifdef WITH_HYDRA
+          #include "hydrabackend.h"
+          #endif
+
+          HydraViewport::HydraViewport(QQuickItem *parent) : QQuickFramebufferObject(parent)
+          {
+              setMirrorVertically(true);
+              setAcceptedMouseButtons(Qt::AllButtons);
+          }
+
+          void HydraViewport::rotate(float dx, float dy) { m_cam.rotate(dx, dy); update(); }
+          void HydraViewport::pan(float dx, float dy) { m_cam.pan(dx, dy); update(); }
+          void HydraViewport::zoom(float f) { m_cam.zoom(f); update(); }
+
+          void HydraViewport::loadScene(const QString &path)
+          {
+              m_scene = path;
+              update();
+          }
+
+          void HydraViewport::setUseHydra(bool on)
+          {
+              if (m_useHydra == on)
+                  return;
+              m_useHydra = on;
+              emit useHydraChanged();
+              update();
+          }
+
+          void HydraViewport::setStatus(const QString &s)
+          {
+              if (m_status == s)
+                  return;
+              m_status = s;
+              emit statusChanged();
+          }
+
+          namespace {
+
+          class ViewportRenderer : public QQuickFramebufferObject::Renderer, protected QOpenGLExtraFunctions
+          {
+          public:
+              void synchronize(QQuickFramebufferObject *item) override
+              {
+                  auto *v = static_cast<HydraViewport *>(item);
+                  m_cam = v->camera();
+                  m_wantHydra = v->useHydra();
+                  m_scene = v->scenePath();
+                  m_item = v;
+                  m_window = v->window();
+              }
+
+              QOpenGLFramebufferObject *createFramebufferObject(const QSize &size) override
+              {
+                  QOpenGLFramebufferObjectFormat f;
+                  f.setAttachment(QOpenGLFramebufferObject::CombinedDepthStencil);
+                  return new QOpenGLFramebufferObject(size, f);
+              }
+
+              void render() override
+              {
+                  if (!m_init) {
+                      initializeOpenGLFunctions();
+                      initGrid();
+                      m_init = true;
+                  }
+                  const QSize sz = framebufferObject()->size();
+                  if (sz.isEmpty())
+                      return;
+                  const QMatrix4x4 view = m_cam.view();
+                  const QMatrix4x4 proj = m_cam.proj(float(sz.width()) / float(sz.height()));
+
+                  QString status;
+                  if (m_wantHydra) {
+          #ifdef WITH_HYDRA
+                      status = m_hydra.render(view, proj, sz, framebufferObject()->handle(), m_scene);
+                      if (status.isEmpty())
+                          status = QStringLiteral("Hydra (Storm) ativo");
+          #else
+                      status = QStringLiteral("Este APK foi compilado sem Hydra (o build do USD falhou)");
+                      drawGrid(proj * view, sz);
+          #endif
+                  } else {
+                      drawGrid(proj * view, sz);
+                      status = QStringLiteral("Grade simples em OpenGL ES (sem Hydra)");
+                  }
+
+                  if (m_item && status != m_lastStatus) {
+                      m_lastStatus = status;
+                      QPointer<HydraViewport> p = m_item;
+                      QMetaObject::invokeMethod(m_item, [p, status] { if (p) p->setStatus(status); },
+                                                Qt::QueuedConnection);
+                  }
+                  if (m_window)
+                      m_window->resetOpenGLState();
+              }
+
+          private:
+              void initGrid()
+              {
+                  m_prog.addShaderFromSourceCode(QOpenGLShader::Vertex,
+                      "#version 300 es\n"
+                      "uniform mat4 mvp;\n"
+                      "layout(location=0) in vec3 p;\n"
+                      "layout(location=1) in vec3 c;\n"
+                      "out vec3 vc;\n"
+                      "void main(){ vc = c; gl_Position = mvp * vec4(p, 1.0); }\n");
+                  m_prog.addShaderFromSourceCode(QOpenGLShader::Fragment,
+                      "#version 300 es\n"
+                      "precision mediump float;\n"
+                      "in vec3 vc;\n"
+                      "out vec4 o;\n"
+                      "void main(){ o = vec4(vc, 1.0); }\n");
+                  m_prog.link();
+
+                  std::vector<float> v;
+                  auto add = [&](float x, float y, float z, float r, float g, float b) {
+                      v.insert(v.end(), {x, y, z, r, g, b});
+                  };
+                  for (int i = -10; i <= 10; ++i) {
+                      const bool axisX = (i == 0); // linha sobre o eixo X (z = 0)
+                      const bool axisZ = (i == 0); // linha sobre o eixo Z (x = 0)
+                      add(-10, 0, i, axisX ? 0.85f : 0.35f, axisX ? 0.25f : 0.35f, axisX ? 0.25f : 0.35f);
+                      add(10, 0, i, axisX ? 0.85f : 0.35f, axisX ? 0.25f : 0.35f, axisX ? 0.25f : 0.35f);
+                      add(i, 0, -10, axisZ ? 0.25f : 0.35f, axisZ ? 0.45f : 0.35f, axisZ ? 0.9f : 0.35f);
+                      add(i, 0, 10, axisZ ? 0.25f : 0.35f, axisZ ? 0.45f : 0.35f, axisZ ? 0.9f : 0.35f);
+                  }
+                  // eixo Y (verde)
+                  add(0, 0, 0, 0.3f, 0.85f, 0.3f);
+                  add(0, 3, 0, 0.3f, 0.85f, 0.3f);
+                  m_vertexCount = int(v.size() / 6);
+
+                  glGenBuffers(1, &m_vbo);
+                  glBindBuffer(GL_ARRAY_BUFFER, m_vbo);
+                  glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(v.size() * sizeof(float)), v.data(), GL_STATIC_DRAW);
+                  glBindBuffer(GL_ARRAY_BUFFER, 0);
+              }
+
+              void drawGrid(const QMatrix4x4 &mvp, const QSize &sz)
+              {
+                  glViewport(0, 0, sz.width(), sz.height());
+                  glClearColor(0.17f, 0.17f, 0.17f, 1.f);
+                  glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+                  glEnable(GL_DEPTH_TEST);
+
+                  m_prog.bind();
+                  m_prog.setUniformValue("mvp", mvp);
+                  glBindBuffer(GL_ARRAY_BUFFER, m_vbo);
+                  glEnableVertexAttribArray(0);
+                  glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float), nullptr);
+                  glEnableVertexAttribArray(1);
+                  glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float),
+                                        reinterpret_cast<void *>(3 * sizeof(float)));
+                  glDrawArrays(GL_LINES, 0, m_vertexCount);
+                  glDisableVertexAttribArray(0);
+                  glDisableVertexAttribArray(1);
+                  glBindBuffer(GL_ARRAY_BUFFER, 0);
+                  m_prog.release();
+              }
+
+              OrbitCamera m_cam;
+              bool m_wantHydra = false;
+              bool m_init = false;
+              QString m_scene;
+              QString m_lastStatus;
+              QPointer<HydraViewport> m_item;
+              QQuickWindow *m_window = nullptr;
+              QOpenGLShaderProgram m_prog;
+              GLuint m_vbo = 0;
+              int m_vertexCount = 0;
+          #ifdef WITH_HYDRA
+              HydraBackend m_hydra;
+          #endif
+          };
+
+          } // namespace
+
+          QQuickFramebufferObject::Renderer *HydraViewport::createRenderer() const
+          {
+              return new ViewportRenderer;
+          }
+          EOF
+
+          mkdir -p hydra-android/src
+          cat > hydra-android/src/hydrabackend.h <<'EOF'
+          #pragma once
+
+          #include <QMatrix4x4>
+          #include <QSize>
+          #include <QString>
+          #include <memory>
+
+          #include <pxr/pxr.h>
+          #include <pxr/usd/usd/stage.h>
+          #include <pxr/usdImaging/usdImagingGL/engine.h>
+
+          // Renderiza uma cena USD com Hydra (Storm) dentro do FBO atual do Qt.
+          class HydraBackend
+          {
+          public:
+              // Retorna string vazia em caso de sucesso, ou a mensagem de erro.
+              QString render(const QMatrix4x4 &view, const QMatrix4x4 &proj, const QSize &size,
+                             unsigned int fbo, const QString &scenePath);
+
+          private:
+              void buildDefaultStage();
+              PXR_NS::UsdStageRefPtr m_stage;
+              std::unique_ptr<PXR_NS::UsdImagingGLEngine> m_engine;
+              QString m_loaded;
+          };
+          EOF
+
+          mkdir -p hydra-android/src
+          cat > hydra-android/src/hydrabackend.cpp <<'EOF'
+          #include "hydrabackend.h"
+
+          #include <pxr/base/gf/matrix4d.h>
+          #include <pxr/base/gf/rect2i.h>
+          #include <pxr/base/gf/vec3d.h>
+          #include <pxr/base/gf/vec3f.h>
+          #include <pxr/base/gf/vec4f.h>
+          #include <pxr/base/tf/errorMark.h>
+          #include <pxr/base/tf/token.h>
+          #include <pxr/base/vt/array.h>
+          #include <pxr/imaging/cameraUtil/framing.h>
+          #include <pxr/imaging/hgi/tokens.h>
+          #include <pxr/usd/sdf/path.h>
+          #include <pxr/usd/usdGeom/basisCurves.h>
+          #include <pxr/usd/usdGeom/cube.h>
+          #include <pxr/usd/usdGeom/metrics.h>
+          #include <pxr/usd/usdGeom/tokens.h>
+          #include <pxr/usd/usdGeom/xformable.h>
+          #include <pxr/usdImaging/usdImagingGL/renderParams.h>
+
+          PXR_NAMESPACE_USING_DIRECTIVE
+
+          static GfMatrix4d toGf(const QMatrix4x4 &m)
+          {
+              // QMatrix4x4 e column-major (vetor coluna); GfMatrix4d usa vetor linha.
+              // Copiar os 16 valores em ordem equivale a transpor, que e o desejado.
+              const float *d = m.constData();
+              GfMatrix4d r;
+              for (int i = 0; i < 4; ++i)
+                  for (int j = 0; j < 4; ++j)
+                      r[i][j] = d[i * 4 + j];
+              return r;
+          }
+
+          void HydraBackend::buildDefaultStage()
+          {
+              m_stage = UsdStage::CreateInMemory();
+              UsdGeomSetStageUpAxis(m_stage, UsdGeomTokens->y);
+
+              VtVec3fArray pts;
+              VtIntArray counts;
+              for (int i = -10; i <= 10; ++i) {
+                  pts.push_back(GfVec3f(-10, 0, float(i)));
+                  pts.push_back(GfVec3f(10, 0, float(i)));
+                  pts.push_back(GfVec3f(float(i), 0, -10));
+                  pts.push_back(GfVec3f(float(i), 0, 10));
+                  counts.push_back(2);
+                  counts.push_back(2);
+              }
+              UsdGeomBasisCurves grade = UsdGeomBasisCurves::Define(m_stage, SdfPath("/Grade"));
+              grade.CreateTypeAttr(VtValue(UsdGeomTokens->linear));
+              grade.CreateCurveVertexCountsAttr(VtValue(counts));
+              grade.CreatePointsAttr(VtValue(pts));
+              grade.CreateWidthsAttr(VtValue(VtFloatArray(1, 0.03f)));
+              grade.SetWidthsInterpolation(UsdGeomTokens->constant);
+              grade.GetDisplayColorPrimvar().Set(VtVec3fArray(1, GfVec3f(0.5f)));
+
+              UsdGeomCube cubo = UsdGeomCube::Define(m_stage, SdfPath("/Cubo"));
+              cubo.CreateSizeAttr(VtValue(2.0));
+              cubo.GetDisplayColorPrimvar().Set(VtVec3fArray(1, GfVec3f(0.9f, 0.5f, 0.2f)));
+              UsdGeomXformable(cubo).AddTranslateOp().Set(GfVec3d(0, 1, 0));
+          }
+
+          QString HydraBackend::render(const QMatrix4x4 &view, const QMatrix4x4 &proj, const QSize &size,
+                                       unsigned int fbo, const QString &scenePath)
+          {
+              TfErrorMark mark;
+              QString err;
+
+              if (!m_stage)
+                  buildDefaultStage();
+
+              if (!scenePath.isEmpty() && scenePath != m_loaded) {
+                  UsdStageRefPtr s = UsdStage::Open(scenePath.toStdString());
+                  if (s) {
+                      m_stage = s;
+                      m_loaded = scenePath;
+                  } else {
+                      m_loaded = scenePath; // nao tenta de novo
+                      err = QStringLiteral("Hydra: falha ao abrir a cena USD");
+                  }
+              }
+
+              if (!m_engine) {
+                  UsdImagingGLEngine::Parameters p;
+                  p.rendererPluginId = TfToken("HdStormRendererPlugin");
+                  m_engine = std::make_unique<UsdImagingGLEngine>(p);
+                  if (m_engine->GetCurrentRendererId().IsEmpty())
+                      err = QStringLiteral("Hydra: o Storm nao inicializou");
+              }
+
+              if (m_engine && err.isEmpty()) {
+                  const GfVec2i dim(size.width(), size.height());
+                  m_engine->SetRenderBufferSize(dim);
+                  m_engine->SetFraming(CameraUtilFraming(GfRect2i(GfVec2i(0, 0), dim[0], dim[1])));
+                  m_engine->SetCameraState(toGf(view), toGf(proj));
+                  m_engine->SetPresentationOutput(HgiTokens->OpenGL, VtValue(uint32_t(fbo)));
+
+                  UsdImagingGLRenderParams params;
+                  params.frame = UsdTimeCode::Default();
+                  params.clearColor = GfVec4f(0.17f, 0.17f, 0.17f, 1.0f);
+                  params.enableLighting = true;
+                  m_engine->Render(m_stage->GetPseudoRoot(), params);
+              }
+
+              if (!mark.IsClean()) {
+                  for (auto it = mark.GetBegin(); it != mark.GetEnd(); ++it) {
+                      err += QStringLiteral("\n") + QString::fromStdString(it->GetCommentary());
+                      if (err.size() > 600)
+                          break;
+                  }
+                  mark.Clear();
+              }
+              return err;
+          }
+          EOF
+
+          mkdir -p hydra-android/qml
+          cat > hydra-android/qml/Main.qml <<'EOF'
+          import QtQuick
+          import QtQuick.Controls
+          import QtQuick.Layouts
+          import QtQuick.Dialogs
+
+          ApplicationWindow {
+              id: window
+              width: 1280
+              height: 600
+              visible: true
+              title: "Hydra teste"
+
+              FileDialog {
+                  id: fileDialog
+                  title: "Escolha uma cena USD"
+                  nameFilters: ["Cenas USD (*.usd *.usda *.usdc *.usdz *.zip)", "Todos os arquivos (*)"]
+                  onAccepted: importer.importFile(selectedFile)
+              }
+
+              Connections {
+                  target: importer
+                  function onSceneReady(path) { viewport.loadScene(path) }
+              }
+
+              HydraViewport {
+                  id: viewport
+                  anchors.fill: parent
+
+                  // 1 dedo: girar
+                  DragHandler {
+                      id: rotHandler
+                      target: null
+                      maximumPointCount: 1
+                      property real lx: 0
+                      property real ly: 0
+                      onActiveChanged: { lx = 0; ly = 0 }
+                      onTranslationChanged: {
+                          if (active) {
+                              viewport.rotate(translation.x - lx, translation.y - ly)
+                              lx = translation.x
+                              ly = translation.y
+                          }
+                      }
+                  }
+
+                  // 2 dedos: pinca = zoom, arrastar = mover (pan)
+                  PinchHandler {
+                      id: pinch
+                      target: null
+                      property real ls: 1
+                      property real ltx: 0
+                      property real lty: 0
+                      onActiveChanged: { ls = 1; ltx = 0; lty = 0 }
+                      onActiveScaleChanged: {
+                          if (active) {
+                              viewport.zoom(activeScale / ls)
+                              ls = activeScale
+                          }
+                      }
+                      onTranslationChanged: {
+                          if (active) {
+                              viewport.pan(translation.x - ltx, translation.y - lty)
+                              ltx = translation.x
+                              lty = translation.y
+                          }
+                      }
+                  }
+
+                  WheelHandler {
+                      onWheel: (event) => viewport.zoom(event.angleDelta.y > 0 ? 1.1 : 0.9)
+                  }
+              }
+
+              Rectangle {
+                  anchors.left: parent.left
+                  anchors.top: parent.top
+                  anchors.margins: 12
+                  width: 360
+                  height: col.implicitHeight + 24
+                  radius: 8
+                  color: "#cc202020"
+
+                  ColumnLayout {
+                      id: col
+                      anchors.fill: parent
+                      anchors.margins: 12
+                      spacing: 8
+
+                      Button {
+                          Layout.fillWidth: true
+                          text: "importar cena usd"
+                          onClicked: fileDialog.open()
+                      }
+
+                      Switch {
+                          text: "Usar Hydra (Storm) - experimental"
+                          checked: viewport.useHydra
+                          onToggled: viewport.useHydra = checked
+                      }
+
+                      Label {
+                          Layout.fillWidth: true
+                          wrapMode: Text.WordWrap
+                          color: "white"
+                          text: importer.message
+                          visible: importer.message !== ""
+                      }
+
+                      Label {
+                          Layout.fillWidth: true
+                          wrapMode: Text.WordWrap
+                          color: "#ffd479"
+                          text: viewport.status
+                          visible: viewport.status !== ""
+                      }
+
+                      Label {
+                          Layout.fillWidth: true
+                          wrapMode: Text.WordWrap
+                          color: "#aaaaaa"
+                          font.pixelSize: 12
+                          text: "1 dedo: girar  |  2 dedos: pinça = zoom, arrastar = mover"
+                      }
+                  }
+              }
+          }
+          EOF
+
+          mkdir -p hydra-android/tools
+          cat > hydra-android/tools/gles_compat.inc <<'EOF'
+          // ---------------------------------------------------------------------------
+          // Compatibilidade OpenGL ES 3.2: emula as funcoes do OpenGL 4.x (DSA e outras)
+          // que o HgiGL/Storm chamam, usando apenas funcoes do GLES.
+          // Inserido em pxr/imaging/garch/glApi.cpp por tools/patch_usd.py.
+          // ---------------------------------------------------------------------------
+          #if defined(__ANDROID__)
+          namespace gles_compat {
+
+          static std::unordered_map<GLuint, GLenum> g_texTarget;
+
+          static GLenum bindingEnumFor(GLenum t)
+          {
+              switch (t) {
+                  case GL_TEXTURE_3D: return GL_TEXTURE_BINDING_3D;
+                  case GL_TEXTURE_2D_ARRAY: return GL_TEXTURE_BINDING_2D_ARRAY;
+                  case GL_TEXTURE_CUBE_MAP: return GL_TEXTURE_BINDING_CUBE_MAP;
+                  case GL_TEXTURE_2D_MULTISAMPLE: return GL_TEXTURE_BINDING_2D_MULTISAMPLE;
+                  default: return GL_TEXTURE_BINDING_2D;
+              }
+          }
+
+          struct TexScope {
+              GLenum target; GLint prev;
+              explicit TexScope(GLuint tex) {
+                  auto it = g_texTarget.find(tex);
+                  target = (it != g_texTarget.end()) ? it->second : GL_TEXTURE_2D;
+                  prev = 0;
+                  glGetIntegerv(bindingEnumFor(target), &prev);
+                  glBindTexture(target, tex);
+              }
+              ~TexScope() { glBindTexture(target, GLuint(prev)); }
+          };
+
+          struct FboScope {
+              GLint prevRead, prevDraw;
+              explicit FboScope(GLuint fbo) {
+                  glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prevRead);
+                  glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevDraw);
+                  glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+              }
+              ~FboScope() {
+                  glBindFramebuffer(GL_READ_FRAMEBUFFER, GLuint(prevRead));
+                  glBindFramebuffer(GL_DRAW_FRAMEBUFFER, GLuint(prevDraw));
+              }
+          };
+
+          struct VaoScope {
+              GLint prev;
+              explicit VaoScope(GLuint vao) {
+                  glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prev);
+                  glBindVertexArray(vao);
+              }
+              ~VaoScope() { glBindVertexArray(GLuint(prev)); }
+          };
+
+          typedef void (*BufferStorageEXT_t)(GLenum, GLsizeiptr, const void*, GLbitfield);
+          static BufferStorageEXT_t g_bufferStorageEXT = nullptr;
+
+          // ---- Buffers ---------------------------------------------------------------
+          static void s_CreateBuffers(GLsizei n, GLuint* b) { glGenBuffers(n, b); }
+          static void s_NamedBufferData(GLuint b, GLsizeiptr size, const void* d, GLenum usage) {
+              glBindBuffer(GL_COPY_WRITE_BUFFER, b);
+              glBufferData(GL_COPY_WRITE_BUFFER, size, d, usage);
+          }
+          static void s_NamedBufferStorage(GLuint b, GLsizeiptr size, const void* d, GLbitfield flags) {
+              glBindBuffer(GL_COPY_WRITE_BUFFER, b);
+              if (g_bufferStorageEXT) g_bufferStorageEXT(GL_COPY_WRITE_BUFFER, size, d, flags);
+              else glBufferData(GL_COPY_WRITE_BUFFER, size, d, GL_DYNAMIC_DRAW);
+          }
+          static void s_NamedBufferSubData(GLuint b, GLintptr off, GLsizeiptr size, const void* d) {
+              glBindBuffer(GL_COPY_WRITE_BUFFER, b);
+              glBufferSubData(GL_COPY_WRITE_BUFFER, off, size, d);
+          }
+          static void* s_MapNamedBufferRange(GLuint b, GLintptr off, GLsizeiptr len, GLbitfield access) {
+              glBindBuffer(GL_COPY_WRITE_BUFFER, b);
+              return glMapBufferRange(GL_COPY_WRITE_BUFFER, off, len, access);
+          }
+          static GLboolean s_UnmapNamedBuffer(GLuint b) {
+              glBindBuffer(GL_COPY_WRITE_BUFFER, b);
+              return glUnmapBuffer(GL_COPY_WRITE_BUFFER);
+          }
+          static void s_FlushMappedNamedBufferRange(GLuint b, GLintptr off, GLsizeiptr len) {
+              glBindBuffer(GL_COPY_WRITE_BUFFER, b);
+              glFlushMappedBufferRange(GL_COPY_WRITE_BUFFER, off, len);
+          }
+          static void s_CopyNamedBufferSubData(GLuint r, GLuint w, GLintptr ro, GLintptr wo, GLsizeiptr size) {
+              glBindBuffer(GL_COPY_READ_BUFFER, r);
+              glBindBuffer(GL_COPY_WRITE_BUFFER, w);
+              glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, ro, wo, size);
+          }
+          static void s_GetNamedBufferSubData(GLuint b, GLintptr off, GLsizeiptr size, void* data) {
+              glBindBuffer(GL_COPY_READ_BUFFER, b);
+              void* p = glMapBufferRange(GL_COPY_READ_BUFFER, off, size, GL_MAP_READ_BIT);
+              if (p) { memcpy(data, p, size_t(size)); glUnmapBuffer(GL_COPY_READ_BUFFER); }
+          }
+
+          // ---- Vertex arrays ------------------------------------------------------------
+          static void s_CreateVertexArrays(GLsizei n, GLuint* a) { glGenVertexArrays(n, a); }
+          static void s_EnableVertexArrayAttrib(GLuint v, GLuint i) { VaoScope s(v); glEnableVertexAttribArray(i); }
+          static void s_VertexArrayAttribBinding(GLuint v, GLuint a, GLuint b) { VaoScope s(v); glVertexAttribBinding(a, b); }
+          static void s_VertexArrayAttribFormat(GLuint v, GLuint a, GLint size, GLenum t, GLboolean n, GLuint off) {
+              VaoScope s(v); glVertexAttribFormat(a, size, t, n, off);
+          }
+          static void s_VertexArrayAttribIFormat(GLuint v, GLuint a, GLint size, GLenum t, GLuint off) {
+              VaoScope s(v); glVertexAttribIFormat(a, size, t, off);
+          }
+          static void s_VertexArrayBindingDivisor(GLuint v, GLuint b, GLuint d) { VaoScope s(v); glVertexBindingDivisor(b, d); }
+
+          // ---- Texturas --------------------------------------------------------------------
+          static void s_CreateTextures(GLenum target, GLsizei n, GLuint* t) {
+              glGenTextures(n, t);
+              for (GLsizei i = 0; i < n; ++i) g_texTarget[t[i]] = target;
+          }
+          static void s_TextureStorage2D(GLuint t, GLsizei lv, GLenum f, GLsizei w, GLsizei h) {
+              TexScope s(t); glTexStorage2D(s.target, lv, f, w, h);
+          }
+          static void s_TextureStorage3D(GLuint t, GLsizei lv, GLenum f, GLsizei w, GLsizei h, GLsizei d) {
+              TexScope s(t); glTexStorage3D(s.target, lv, f, w, h, d);
+          }
+          static void s_TextureSubImage2D(GLuint t, GLint lv, GLint x, GLint y, GLsizei w, GLsizei h, GLenum f, GLenum ty, const void* p) {
+              TexScope s(t); glTexSubImage2D(s.target, lv, x, y, w, h, f, ty, p);
+          }
+          static void s_TextureSubImage3D(GLuint t, GLint lv, GLint x, GLint y, GLint z, GLsizei w, GLsizei h, GLsizei d, GLenum f, GLenum ty, const void* p) {
+              TexScope s(t); glTexSubImage3D(s.target, lv, x, y, z, w, h, d, f, ty, p);
+          }
+          static void s_TextureParameteri(GLuint t, GLenum pn, GLint v) { TexScope s(t); glTexParameteri(s.target, pn, v); }
+          static void s_TextureParameterf(GLuint t, GLenum pn, GLfloat v) { TexScope s(t); glTexParameterf(s.target, pn, v); }
+          static void s_GenerateTextureMipmap(GLuint t) { TexScope s(t); glGenerateMipmap(s.target); }
+          static void s_BindTextures(GLuint first, GLsizei count, const GLuint* tex) {
+              for (GLsizei i = 0; i < count; ++i) {
+                  glActiveTexture(GL_TEXTURE0 + first + i);
+                  GLuint t = tex ? tex[i] : 0;
+                  auto it = g_texTarget.find(t);
+                  glBindTexture(it != g_texTarget.end() ? it->second : GL_TEXTURE_2D, t);
+              }
+              glActiveTexture(GL_TEXTURE0);
+          }
+          static void s_BindSamplers(GLuint first, GLsizei count, const GLuint* smp) {
+              for (GLsizei i = 0; i < count; ++i) glBindSampler(first + i, smp ? smp[i] : 0);
+          }
+          static void s_CreateSamplers(GLsizei n, GLuint* s) { glGenSamplers(n, s); }
+
+          // ---- Framebuffers --------------------------------------------------------------------
+          static void s_CreateFramebuffers(GLsizei n, GLuint* f) { glGenFramebuffers(n, f); }
+          static void s_NamedFramebufferTexture(GLuint fb, GLenum att, GLuint tex, GLint lv) {
+              FboScope s(fb); glFramebufferTexture(GL_FRAMEBUFFER, att, tex, lv);
+          }
+          static void s_NamedFramebufferDrawBuffers(GLuint fb, GLsizei n, const GLenum* b) {
+              FboScope s(fb); glDrawBuffers(n, b);
+          }
+          static GLenum s_CheckNamedFramebufferStatus(GLuint fb, GLenum target) {
+              FboScope s(fb); return glCheckFramebufferStatus(target);
+          }
+          static void s_BlitNamedFramebuffer(GLuint r, GLuint d, GLint sx0, GLint sy0, GLint sx1, GLint sy1,
+                                             GLint dx0, GLint dy0, GLint dx1, GLint dy1, GLbitfield mask, GLenum filter) {
+              GLint pr, pd;
+              glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &pr);
+              glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &pd);
+              glBindFramebuffer(GL_READ_FRAMEBUFFER, r);
+              glBindFramebuffer(GL_DRAW_FRAMEBUFFER, d);
+              glBlitFramebuffer(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter);
+              glBindFramebuffer(GL_READ_FRAMEBUFFER, GLuint(pr));
+              glBindFramebuffer(GL_DRAW_FRAMEBUFFER, GLuint(pd));
+          }
+          static void s_ClearNamedFramebufferfv(GLuint fb, GLenum buf, GLint i, const GLfloat* v) {
+              FboScope s(fb); glClearBufferfv(buf, i, v);
+          }
+          static void s_ClearNamedFramebufferiv(GLuint fb, GLenum buf, GLint i, const GLint* v) {
+              FboScope s(fb); glClearBufferiv(buf, i, v);
+          }
+          static void s_ClearNamedFramebufferuiv(GLuint fb, GLenum buf, GLint i, const GLuint* v) {
+              FboScope s(fb); glClearBufferuiv(buf, i, v);
+          }
+
+          // ---- Estado e desenho -------------------------------------------------------------------
+          static void s_PolygonMode(GLenum, GLenum) { /* GLES nao tem: sempre preenchido */ }
+          static void s_ClipControl(GLenum, GLenum) { /* GLES nao tem */ }
+          static void s_DepthRange(GLdouble n, GLdouble f) { glDepthRangef(GLfloat(n), GLfloat(f)); }
+          static void s_MultiDrawElementsIndirect(GLenum mode, GLenum type, const void* indirect, GLsizei count, GLsizei stride) {
+              const GLsizei st = stride ? stride : 20; // sizeof(DrawElementsIndirectCommand)
+              for (GLsizei i = 0; i < count; ++i)
+                  glDrawElementsIndirect(mode, type, reinterpret_cast<const char*>(indirect) + size_t(i) * size_t(st));
+          }
+
+          static void install()
+          {
+              g_bufferStorageEXT = (BufferStorageEXT_t) loadFunction("glBufferStorageEXT");
+
+              glCreateBuffers = (decltype(glCreateBuffers)) &s_CreateBuffers;
+              glNamedBufferData = (decltype(glNamedBufferData)) &s_NamedBufferData;
+              glNamedBufferStorage = (decltype(glNamedBufferStorage)) &s_NamedBufferStorage;
+              glNamedBufferSubData = (decltype(glNamedBufferSubData)) &s_NamedBufferSubData;
+              glMapNamedBufferRange = (decltype(glMapNamedBufferRange)) &s_MapNamedBufferRange;
+              glUnmapNamedBuffer = (decltype(glUnmapNamedBuffer)) &s_UnmapNamedBuffer;
+              glFlushMappedNamedBufferRange = (decltype(glFlushMappedNamedBufferRange)) &s_FlushMappedNamedBufferRange;
+              glCopyNamedBufferSubData = (decltype(glCopyNamedBufferSubData)) &s_CopyNamedBufferSubData;
+              glGetNamedBufferSubData = (decltype(glGetNamedBufferSubData)) &s_GetNamedBufferSubData;
+              glCreateVertexArrays = (decltype(glCreateVertexArrays)) &s_CreateVertexArrays;
+              glEnableVertexArrayAttrib = (decltype(glEnableVertexArrayAttrib)) &s_EnableVertexArrayAttrib;
+              glVertexArrayAttribBinding = (decltype(glVertexArrayAttribBinding)) &s_VertexArrayAttribBinding;
+              glVertexArrayAttribFormat = (decltype(glVertexArrayAttribFormat)) &s_VertexArrayAttribFormat;
+              glVertexArrayAttribIFormat = (decltype(glVertexArrayAttribIFormat)) &s_VertexArrayAttribIFormat;
+              glVertexArrayBindingDivisor = (decltype(glVertexArrayBindingDivisor)) &s_VertexArrayBindingDivisor;
+              glCreateTextures = (decltype(glCreateTextures)) &s_CreateTextures;
+              glTextureStorage2D = (decltype(glTextureStorage2D)) &s_TextureStorage2D;
+              glTextureStorage3D = (decltype(glTextureStorage3D)) &s_TextureStorage3D;
+              glTextureSubImage2D = (decltype(glTextureSubImage2D)) &s_TextureSubImage2D;
+              glTextureSubImage3D = (decltype(glTextureSubImage3D)) &s_TextureSubImage3D;
+              glTextureParameteri = (decltype(glTextureParameteri)) &s_TextureParameteri;
+              glTextureParameterf = (decltype(glTextureParameterf)) &s_TextureParameterf;
+              glGenerateTextureMipmap = (decltype(glGenerateTextureMipmap)) &s_GenerateTextureMipmap;
+              glBindTextures = (decltype(glBindTextures)) &s_BindTextures;
+              glBindSamplers = (decltype(glBindSamplers)) &s_BindSamplers;
+              glCreateSamplers = (decltype(glCreateSamplers)) &s_CreateSamplers;
+              glCreateFramebuffers = (decltype(glCreateFramebuffers)) &s_CreateFramebuffers;
+              glNamedFramebufferTexture = (decltype(glNamedFramebufferTexture)) &s_NamedFramebufferTexture;
+              glNamedFramebufferDrawBuffers = (decltype(glNamedFramebufferDrawBuffers)) &s_NamedFramebufferDrawBuffers;
+              glCheckNamedFramebufferStatus = (decltype(glCheckNamedFramebufferStatus)) &s_CheckNamedFramebufferStatus;
+              glBlitNamedFramebuffer = (decltype(glBlitNamedFramebuffer)) &s_BlitNamedFramebuffer;
+              glClearNamedFramebufferfv = (decltype(glClearNamedFramebufferfv)) &s_ClearNamedFramebufferfv;
+              glClearNamedFramebufferiv = (decltype(glClearNamedFramebufferiv)) &s_ClearNamedFramebufferiv;
+              glClearNamedFramebufferuiv = (decltype(glClearNamedFramebufferuiv)) &s_ClearNamedFramebufferuiv;
+              glPolygonMode = (decltype(glPolygonMode)) &s_PolygonMode;
+              glClipControl = (decltype(glClipControl)) &s_ClipControl;
+              glDepthRange = (decltype(glDepthRange)) &s_DepthRange;
+              glMultiDrawElementsIndirect = (decltype(glMultiDrawElementsIndirect)) &s_MultiDrawElementsIndirect;
+          }
+
+          } // namespace gles_compat
+          #endif
+          EOF
+
+          mkdir -p hydra-android/tools
+          cat > hydra-android/tools/patch_usd.py <<'EOF'
+          #!/usr/bin/env python3
+          """Aplica as adaptacoes para Android/OpenGL ES no codigo do OpenUSD.
+          Uso: patch_usd.py <pasta-do-OpenUSD> <gles_compat.inc>
+          Cada patch imprime OK ou AVISO; nenhum interrompe o build.
+          """
+          import pathlib, re, sys
+
+          root = pathlib.Path(sys.argv[1])
+          shim = pathlib.Path(sys.argv[2]).read_text()
+
+
+          def patch(rel, fn):
+              p = root / rel
+              if not p.exists():
+                  print("AVISO: arquivo nao existe:", rel)
+                  return
+              old = p.read_text()
+              new = fn(old)
+              if new == old:
+                  print("AVISO: nenhuma mudanca em", rel)
+              else:
+                  p.write_text(new)
+                  print("OK:", rel)
+
+
+          # 1) CMake: no Android nao existe libGL; usa GLESv3/EGL.
+          def cmake_gl(t):
+              return t.replace(
+                  "find_package(OpenGL REQUIRED)",
+                  """if (ANDROID)
+                      set(OPENGL_FOUND TRUE)
+                      set(OPENGL_gl_LIBRARY GLESv3)
+                      set(OPENGL_LIBRARIES GLESv3 EGL)
+                      set(OPENGL_INCLUDE_DIR "")
+                      set(OPENGL_INCLUDE_DIRS "")
+                  else()
+                      find_package(OpenGL REQUIRED)
+                  endif()""")
+
+
+          patch("cmake/defaults/Packages.cmake", cmake_gl)
+
+
+          # 2) garch: carrega libGLESv3/libEGL e instala as emulacoes.
+          def garch(t):
+              t = t.replace("#include <vector>\n", "#include <vector>\n#include <unordered_map>\n", 1)
+              old_lib = ('    libHandle = ArchLibraryOpen("libGL.so.1", RTLD_LAZY | RTLD_LOCAL);\n'
+                         '    libGetProcAddress = (PFNGETPROCADDRESS) ArchLibraryGetSymbolAddress(libHandle, "glXGetProcAddressARB");\n')
+              new_lib = ('#if defined(__ANDROID__)\n'
+                         '    libHandle = ArchLibraryOpen("libGLESv3.so", RTLD_LAZY | RTLD_LOCAL);\n'
+                         '    {\n'
+                         '        void* egl = ArchLibraryOpen("libEGL.so", RTLD_LAZY | RTLD_LOCAL);\n'
+                         '        libGetProcAddress = (PFNGETPROCADDRESS) ArchLibraryGetSymbolAddress(egl, "eglGetProcAddress");\n'
+                         '    }\n'
+                         '#else\n' + old_lib + '#endif\n')
+              t = t.replace(old_lib, new_lib)
+              t = t.replace("bool GarchGLApiLoad()\n", shim + "\nbool GarchGLApiLoad()\n", 1)
+              t = t.replace(
+                  "    return TF_VERIFY(loadLibrary()) && TF_VERIFY(loadSymbols());\n",
+                  "    bool ok = TF_VERIFY(loadLibrary()) && TF_VERIFY(loadSymbols());\n"
+                  "#if defined(__ANDROID__)\n"
+                  "    if (ok) { gles_compat::install(); }\n"
+                  "#endif\n"
+                  "    return ok;\n")
+              return t
+
+
+          patch("pxr/imaging/garch/glApi.cpp", garch)
+
+          # 3) HgiGL aceita GLES 3.2 (o parser de versao ja le "OpenGL ES 3.2" como 320).
+          patch("pxr/imaging/hgiGL/hgi.cpp",
+                lambda t: re.sub(r"GetAPIVersion\(\)\s*>=\s*450", "GetAPIVersion() >= 320", t))
+
+          # 4) GLES nao tem double.
+          patch("pxr/imaging/hgiGL/capabilities.cpp",
+                lambda t: re.sub(r"(HgiDeviceCapabilitiesBitsShaderDoublePrecision,\s*)true", r"\1false", t))
+
+
+          # 5) Shaders: '#version 320 es' + precisao.
+          def shader_version(t):
+              return re.sub(
+                  r'ss\s*<<\s*"#version "\s*<<\s*std::to_string\(glslVersion\)\s*<<\s*"\\n";',
+                  'ss << "#version " << std::to_string(glslVersion) << " es\\n"'
+                  ' << "precision highp float;\\nprecision highp int;\\n"'
+                  ' << "precision highp sampler2D;\\nprecision highp sampler3D;\\n"'
+                  ' << "precision highp samplerBuffer;\\nprecision highp isamplerBuffer;\\n";',
+                  t)
+
+
+          patch("pxr/imaging/hgiGL/shaderGenerator.cpp", shader_version)
+          EOF
+
+      - name: Cache do USD e dependencias
+        uses: actions/cache@v4
+        with:
+          path: |
+            deps
+            usd-install
+          key: usd-android-${{ env.USD_TAG }}-tbb-${{ env.TBB_TAG }}-osd-${{ env.OSD_TAG }}-v1
+
+      - name: OpenUSD para Android (experimental)
+        id: usd
+        continue-on-error: true
+        run: |
+          set -eo pipefail
+          exec > >(tee usd-build.log) 2>&1
+          NDK="$ANDROID_SDK_ROOT/ndk/$NDK_VERSION"
+          TC="$NDK/build/cmake/android.toolchain.cmake"
+          ANDROID_OPTS="-DCMAKE_TOOLCHAIN_FILE=$TC -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28 -DANDROID_STL=c++_shared -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON"
+          mkdir -p "$DEPS" "$USD_PREFIX"
+
+          if [ -f "$USD_PREFIX/lib/libusd_ms.so" ]; then
+            echo "USD encontrado no cache"
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "=== oneTBB ==="
+          git clone --depth 1 --branch "$TBB_TAG" https://github.com/oneapi-src/oneTBB tbb-src
+          cmake -S tbb-src -B tbb-build -G Ninja $ANDROID_OPTS \
+            -DCMAKE_INSTALL_PREFIX="$DEPS" -DTBB_TEST=OFF -DTBB_STRICT=OFF -DBUILD_SHARED_LIBS=ON
+          cmake --build tbb-build -j"$(nproc)"
+          cmake --install tbb-build
+
+          echo "=== OpenSubdiv ==="
+          git clone --depth 1 --branch "$OSD_TAG" https://github.com/PixarAnimationStudios/OpenSubdiv osd-src
+          cmake -S osd-src -B osd-build -G Ninja $ANDROID_OPTS \
+            -DCMAKE_INSTALL_PREFIX="$DEPS" -DBUILD_SHARED_LIBS=OFF \
+            -DNO_EXAMPLES=ON -DNO_TUTORIALS=ON -DNO_REGRESSION=ON -DNO_DOC=ON -DNO_OMP=ON \
+            -DNO_CUDA=ON -DNO_OPENCL=ON -DNO_CLEW=ON -DNO_PTEX=ON -DNO_GLFW=ON \
+            -DNO_OPENGL=ON -DNO_METAL=ON -DNO_DX=ON -DNO_TBB=ON
+          cmake --build osd-build -j"$(nproc)"
+          cmake --install osd-build
+
+          echo "=== OpenUSD $USD_TAG ==="
+          git clone --depth 1 --branch "$USD_TAG" https://github.com/PixarAnimationStudios/OpenUSD usd-src
+          python3 hydra-android/tools/patch_usd.py usd-src hydra-android/tools/gles_compat.inc
+          cmake -S usd-src -B usd-build -G Ninja $ANDROID_OPTS \
+            -DCMAKE_INSTALL_PREFIX="$USD_PREFIX" -DCMAKE_PREFIX_PATH="$DEPS" -DCMAKE_FIND_ROOT_PATH="$DEPS" \
+            -DTBB_ROOT_DIR="$DEPS" -DOPENSUBDIV_ROOT_DIR="$DEPS" \
+            -DBUILD_SHARED_LIBS=ON -DPXR_BUILD_MONOLITHIC=ON \
+            -DPXR_ENABLE_PYTHON_SUPPORT=OFF -DPXR_BUILD_IMAGING=ON -DPXR_BUILD_USD_IMAGING=ON \
+            -DPXR_ENABLE_GL_SUPPORT=ON -DPXR_BUILD_TESTS=OFF -DPXR_BUILD_EXAMPLES=OFF \
+            -DPXR_BUILD_TUTORIALS=OFF -DPXR_BUILD_USDVIEW=OFF -DPXR_BUILD_USD_TOOLS=OFF \
+            -DPXR_BUILD_DOCUMENTATION=OFF -DPXR_BUILD_EMBREE_PLUGIN=OFF -DPXR_BUILD_PRMAN_PLUGIN=OFF \
+            -DPXR_BUILD_OPENIMAGEIO_PLUGIN=OFF -DPXR_BUILD_OPENCOLORIO_PLUGIN=OFF \
+            -DPXR_BUILD_ALEMBIC_PLUGIN=OFF -DPXR_BUILD_DRACO_PLUGIN=OFF \
+            -DPXR_ENABLE_MATERIALX_SUPPORT=OFF -DPXR_BUILD_MATERIALX_PLUGIN=OFF \
+            -DPXR_ENABLE_PTEX_SUPPORT=OFF -DPXR_ENABLE_OPENVDB_SUPPORT=OFF \
+            -DCMAKE_CXX_FLAGS="-Wno-error -Wno-deprecated-declarations"
+          cmake --build usd-build -j"$(nproc)"
+          cmake --install usd-build
+          test -f "$USD_PREFIX/lib/libusd_ms.so"
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+
+      - name: Salvar log do USD
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: usd-build-log
+          path: usd-build.log
+          if-no-files-found: ignore
+
+      - name: Plugins do USD como assets do APK
+        if: steps.usd.outputs.ok == 'true'
+        run: |
+          mkdir -p android-src/assets
+          cp -r "$USD_PREFIX/lib/usd" android-src/assets/usd
+          find android-src/assets/usd -name plugInfo.json | head -5
+
+      - name: Compilar o APK
+        env:
+          USD_OK: ${{ steps.usd.outputs.ok }}
+        run: |
+          set -o pipefail
+          QTA="$QT_DIR/$QT_VERSION/android_arm64_v8a"
+          QTH="$QT_DIR/$QT_VERSION/gcc_64"
+          COMMON=(-G Ninja
+            -DCMAKE_TOOLCHAIN_FILE="$QTA/lib/cmake/Qt6/qt.toolchain.cmake"
+            -DCMAKE_PREFIX_PATH="$QTA" -DQT_HOST_PATH="$QTH"
+            -DQT_ANDROID_SDK_ROOT="$ANDROID_SDK_ROOT"
+            -DQT_ANDROID_NDK_ROOT="$ANDROID_SDK_ROOT/ndk/$NDK_VERSION"
+            -DQT_ANDROID_ABIS=arm64-v8a -DCMAKE_BUILD_TYPE=Debug)
+          mkdir -p dist
+
+          if [ "$USD_OK" = "true" ]; then
+            echo "=== Tentando compilar COM Hydra ==="
+            if cmake -S hydra-android -B build-hydra "${COMMON[@]}" -DWITH_HYDRA=ON \
+                 -DUSD_PREFIX="$USD_PREFIX" -DTBB_PREFIX="$DEPS" \
+                 -DANDROID_SRC_DIR="$PWD/android-src" \
+                 -DCMAKE_FIND_ROOT_PATH="$USD_PREFIX;$DEPS" 2>&1 | tee app-hydra.log \
+               && cmake --build build-hydra --target hydraApp_make_apk 2>&1 | tee -a app-hydra.log; then
+              find build-hydra -name "*.apk" -exec cp {} dist/hydra-teste-COM-hydra.apk \; || true
+            else
+              echo "::warning::O build com Hydra falhou; veja app-hydra.log. Compilando sem Hydra."
+            fi
+          fi
+
+          if ! ls dist/*.apk >/dev/null 2>&1; then
+            echo "=== Compilando SEM Hydra ==="
+            cmake -S hydra-android -B build-plain "${COMMON[@]}" -DWITH_HYDRA=OFF 2>&1 | tee app-plain.log
+            cmake --build build-plain --target hydraApp_make_apk 2>&1 | tee -a app-plain.log
+            find build-plain -name "*.apk" -exec cp {} dist/hydra-teste-SEM-hydra.apk \;
+          fi
+          ls -la dist
+          test -n "$(ls dist/*.apk 2>/dev/null)"
+
+      - name: Publicar APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: hydra-teste-apk
+          path: dist/*.apk
+          if-no-files-found: error
+
+      - name: Salvar logs do app
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-build-logs
+          path: |
+            app-hydra.log
+            app-plain.log
+          if-no-files-found: ignore
